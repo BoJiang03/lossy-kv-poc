@@ -1,0 +1,119 @@
+From 2fa24285d4c40c745043e87bf9ee71ed198c2dcf Mon Sep 17 00:00:00 2001
+From: BoJiang03 <192452484+BoJiang03@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:33:21 +0000
+Subject: [PATCH 1/2] [Bugfix][MP] Apply KV cache group edits to pure-attention
+ models
+
+Gemma 4 pages its global attention layers at a 64-token kernel block while
+their logical block is 128 tokens. The edits that re-page such a tensor ran
+only for Mamba hybrids, so LMCache addressed kernel pages as logical blocks
+and a hit restored wrong KV for every global layer.
+
+Signed-off-by: BoJiang03 <192452484+BoJiang03@users.noreply.github.com>
+---
+ .../integration/vllm/kv_cache_group_edits.md  |  6 ++--
+ .../integration/vllm/kv_cache_group_edits.py  |  9 ++---
+ .../vllm/test_vllm_kv_cache_group_edits.py    | 36 +++++++++++++++++++
+ 3 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/docs/design/integration/vllm/kv_cache_group_edits.md b/docs/design/integration/vllm/kv_cache_group_edits.md
+index 7e80f2f9..09efd4d7 100644
+--- a/docs/design/integration/vllm/kv_cache_group_edits.md
++++ b/docs/design/integration/vllm/kv_cache_group_edits.md
+@@ -33,8 +33,10 @@ the config + tensors already resolve.
+ 
+ ## Edits
+ 
+-Both rules apply only to Mamba-hybrid models (the registry is only consulted
+-when `kv_cache_config.has_mamba_layers`).
++The registry is consulted for every model, not only Mamba hybrids: a
++pure-attention hybrid whose groups differ in bytes per token (Gemma 4: sliding
++groups page at 64 tokens, global groups at a 128-token logical block that the
++backend pages at 64) violates the invariant too.
+ 
+ ### 1. Mamba state pages
+ 
+diff --git a/lmcache/integration/vllm/kv_cache_group_edits.py b/lmcache/integration/vllm/kv_cache_group_edits.py
+index 3309c68b..956f2314 100644
+--- a/lmcache/integration/vllm/kv_cache_group_edits.py
++++ b/lmcache/integration/vllm/kv_cache_group_edits.py
+@@ -61,7 +61,6 @@ from lmcache.integration.vllm.kv_cache_groups import (
+     group_layer_specs,
+     group_mamba_cache_mode,
+     group_specs,
+-    model_has_mamba_layers,
+     model_kv_cache_groups,
+ )
+ from lmcache.v1.common.kv_format.contiguity import (
+@@ -1163,8 +1162,10 @@ def apply_kv_cache_group_edits(
+ 
+     Each layer is checked against the ``_EDITS`` rules (first match wins) and
+     re-viewed by the matching rule; layers matching no rule pass through
+-    unchanged. ``None`` configs and configs without Mamba groups are returned
+-    as-is (as a dict): all current rules only apply to Mamba-hybrid models.
++    unchanged. A ``None`` config is returned as-is (as a dict). Pure-attention
++    models are edited too: a hybrid of attention groups with different
++    per-token bytes (e.g. Gemma 4) gets a larger logical block than the
++    backend's kernel page in some group.
+ 
+     Args:
+         kv_cache_config: vLLM ``KVCacheConfig`` (read for per-group specs).
+@@ -1182,7 +1183,7 @@ def apply_kv_cache_group_edits(
+     """
+     # Backstop for connectors initialized without a kv_cache_config.
+     validate_kv_cache_groups(kv_cache_config)
+-    if kv_cache_config is None or not model_has_mamba_layers(kv_cache_config):
++    if kv_cache_config is None:
+         return dict(kv_caches)
+ 
+     edited = dict(kv_caches)
+diff --git a/tests/integration/vllm/test_vllm_kv_cache_group_edits.py b/tests/integration/vllm/test_vllm_kv_cache_group_edits.py
+index f976b3da..eae8e169 100644
+--- a/tests/integration/vllm/test_vllm_kv_cache_group_edits.py
++++ b/tests/integration/vllm/test_vllm_kv_cache_group_edits.py
+@@ -334,6 +334,42 @@ def test_subpaged_edit_with_mamba_on_another_stage(edits: ModuleType) -> None:
+     assert edited["attn.0"].data_ptr() == cache.data_ptr()
+ 
+ 
++def test_subpaged_edit_fires_without_mamba_layers(edits: ModuleType) -> None:
++    """A pure-attention model can be sub-paged too and must be re-paged.
++
++    Gemma 4 shape: sliding layers page at their 64-token block, while the
++    global layers' block is 128 tokens (equal page bytes, half the bytes per
++    token) and the backend pages them at 64. Skipping the edit because no
++    Mamba layer exists made LMCache address the global group's kernel pages
++    as logical blocks and restore wrong KV.
++    """
++    sliding_spec = _Spec(
++        kind=_SpecKind.SLIDING_WINDOW,
++        block_size=KERNEL_BLOCK_SIZE,
++        page_size_bytes=_attention_page_bytes(),
++    )
++    sliding_cache = _fused_kv_cache(kernel_block_size=KERNEL_BLOCK_SIZE)
++    global_cache = _fused_kv_cache()
++    config = _Config(
++        kv_cache_groups=[
++            _Group(layer_names=["sliding.0"], kv_cache_spec=sliding_spec),
++            _Group(layer_names=["global.0"], kv_cache_spec=_attention_spec()),
++        ],
++        has_mamba_layers=False,
++    )
++
++    edited = edits.apply_kv_cache_group_edits(
++        config,
++        {"sliding.0": sliding_cache, "global.0": global_cache},
++        layout_hints={},
++    )
++
++    assert edited["sliding.0"] is sliding_cache
++    assert edited["global.0"].shape[0] == NUM_LOGICAL_BLOCKS
++    assert edited["global.0"].shape[2] == LOGICAL_BLOCK_SIZE
++    assert edited["global.0"].data_ptr() == global_cache.data_ptr()
++
++
+ @pytest.mark.parametrize("make_cache", [_fused_kv_cache, _split_kv_cache])
+ def test_subpaged_edit_skips_unsubpaged_tensor(edits, make_cache):
+     """A backend paging at the logical block size needs no edit.
+-- 
+2.43.0
+

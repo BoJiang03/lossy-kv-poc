@@ -1,0 +1,132 @@
+From f0beb76f9dbb3314bbbd246fd5d9f3498f82fc1d Mon Sep 17 00:00:00 2001
+From: BoJiang03 <192452484+BoJiang03@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:33:22 +0000
+Subject: [PATCH 2/2] [MP] Optional hooks for the lkv lossy KV codec
+
+When the lkv package is importable, the MP server lets it take over the
+chunks of the object groups it supports:
+
+- get_layout_desc: lkv may describe a chunk as one flat uint8 buffer of a
+  fixed size (the compressed chunk) instead of the per-kernel-group tensors.
+- transfer_kv_per_object_group: lkv may perform the whole store (gather +
+  encode + D2H) or load (H2D + decode + scatter) for an object group.
+- store / retrieve: the chunk's first token position is passed to lkv.
+
+Without lkv, or with LKV_MODE unset, nothing changes.
+
+The connector also pins every block a store reads while LKV_MODE=on (or
+LMCACHE_PIN_STORE_BLOCKS=1). A sliding-window group frees its
+out-of-window blocks while the request runs, and a slower store (the
+lossy encode) could otherwise still be reading them when they are reused.
+
+Signed-off-by: BoJiang03 <192452484+BoJiang03@users.noreply.github.com>
+---
+ .../integration/vllm/lmcache_mp_connector.py  | 17 ++++++++++++++++
+ .../modules/lmcache_driven_transfer.py        | 20 +++++++++++++++++++
+ .../object_group_transfer/dispatch.py         | 10 ++++++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/lmcache/integration/vllm/lmcache_mp_connector.py b/lmcache/integration/vllm/lmcache_mp_connector.py
+index ddf02b52..c810e356 100644
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -3,6 +3,7 @@
+ # Standard
+ from collections.abc import Iterable
+ from typing import TYPE_CHECKING, Any
++import os
+ import math
+ import sys
+ import time
+@@ -2501,6 +2502,22 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
+                     if r_meta.op.block_ids[group][index] != block_id:
+                         r_meta.op.block_ids[group][index] = block_id
+                         used_blocks.append(block_id)
++            pool = self._gpu_block_pool
++            if pool is not None and (
++                os.environ.get("LKV_MODE") == "on"
++                or os.environ.get("LMCACHE_PIN_STORE_BLOCKS") == "1"
++            ):
++                # lkv: hold every block the store reads until the store ends. A
++                # sliding-window group frees its out-of-window blocks while the
++                # request runs, and a slow store (lossy encode) can still be
++                # reading them when they are reused.
++                null_id = pool.null_block.block_id
++                seen = set(used_blocks)
++                for group_block_ids in r_meta.op.block_ids:
++                    for block_id in group_block_ids:
++                        if block_id != null_id and block_id not in seen:
++                            seen.add(block_id)
++                            used_blocks.append(block_id)
+             if self.lazy_offload:
+                 # In lazy_offload mode, add to pending queue instead of immediate store
+                 self._lazy_offload_manager.add_store_candidate(r_meta)
+diff --git a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+index a0b3f04a..8c6ef7cf 100644
+--- a/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
++++ b/lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py
+@@ -105,6 +105,14 @@ def get_layout_desc(
+         MemoryLayoutDesc: The memory layout description containing shapes and
+         dtypes, one entry per kernel group in the object group.
+     """
++    try:
++        import lkv
++
++        nbytes = lkv.layout(cache_context, num_tokens, object_group_id)
++        if nbytes is not None:  # lkv's own chunk format: one flat byte buffer
++            return MemoryLayoutDesc(shapes=[torch.Size([nbytes])], dtypes=[torch.uint8])
++    except ImportError:
++        pass
+     object_group = cache_context.kv_layer_groups_manager.object_groups[object_group_id]
+     shapes_and_dtypes = [
+         cache_context.get_kernel_group_shape_dtype(num_tokens, kernel_group_idx)
+@@ -1213,6 +1221,12 @@ class LMCacheDrivenTransferModule(
+             total_bytes: int = 0
+             store_succeeded = False
+             try:
++                try:
++                    import lkv
++
++                    lkv.set_pos0(key.start)
++                except ImportError:
++                    pass
+                 for obj_group_id in range(num_object_groups):
+                     obj_keys = obj_keys_per_obj_group[obj_group_id]
+                     skip_mask = skipped_chunks[obj_group_id]
+@@ -1615,6 +1629,12 @@ class LMCacheDrivenTransferModule(
+             total_bytes = 0
+             handler_outcome = DMAFlushResult.OK
+             try:
++                try:
++                    import lkv
++
++                    lkv.set_pos0(key.start)
++                except ImportError:
++                    pass
+                 for obj_group_id in range(num_object_groups):
+                     if obj_group_id in skipped_groups:
+                         continue
+diff --git a/lmcache/v1/multiprocess/object_group_transfer/dispatch.py b/lmcache/v1/multiprocess/object_group_transfer/dispatch.py
+index 53130cd5..23723f84 100644
+--- a/lmcache/v1/multiprocess/object_group_transfer/dispatch.py
++++ b/lmcache/v1/multiprocess/object_group_transfer/dispatch.py
+@@ -60,6 +60,16 @@ def transfer_kv_per_object_group(
+         ValueError: If a None entry is found on retrieve.
+         NotImplementedError: If an object is owned by a peer.
+     """
++    try:
++        import lkv
++    except ImportError:
++        lkv = None
++    h2d = direction == lmcache_native.TransferDirection.H2D
++    if lkv is not None and lkv.xfer(
++        cache_context, block_ids_gpu, memory_objs, object_group_id,
++        skip_first_n_tokens, h2d, block_ids_host=block_ids_host,
++    ):
++        return
+     for engine, start, end in split_into_runs(cache_context, memory_objs):
+         transfer = BulkyTransfer(
+             memory_objs,
+-- 
+2.43.0
+

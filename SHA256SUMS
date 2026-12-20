@@ -1,0 +1,5 @@
+cc3bfde70522cbaa9fba961e5b87f67e8d46c0942d4a5a18c7c90dd345b7de98  lkv-0.1.0-cp312-abi3-linux_x86_64.whl
+a5abaa8be64b5345e781f2a560821123c5b02fdbc71b2a491e359af25d6fae52  tables/gemma4.lkv
+da18c04c43f151d1f8ab9037e5a05c170491cee5a2967c78d7a409db0342a9bc  tables/muse.lkv
+520728f36f0e24824eecaf024123b1efbd7404dac43c61bcaba2b0ef9040f5c6  lmcache-patches/0001-Bugfix-MP-Apply-KV-cache-group-edits-to-pure-attenti.patch
+e6942a073f1b6f33d4979696b3864410e06d6002d7e83e8b2009e2d335e92c96  lmcache-patches/0002-MP-Optional-hooks-for-the-lkv-lossy-KV-codec.patch
